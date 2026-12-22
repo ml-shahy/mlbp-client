@@ -1,0 +1,137 @@
+{
+  "protocol_version": "MLBP-4.1",
+  "note": "Fixed keys/nonces for interop tests only. Never reuse a nonce in production.",
+  "vectors": [
+    {
+      "name": "topup-200",
+      "context": {
+        "environment": "sandbox",
+        "partner_id": "partner-1",
+        "session_id": "sess-0001-abcdef",
+        "key_id": "key-0001",
+        "http_method": "POST",
+        "external_path": "/bp/api/v3/business-partners/topups"
+      },
+      "c2s_key": "ERERERERERERERERERERERERERERERERERERERERERE",
+      "s2c_key": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "request": {
+        "message_id": "00000000-0000-4000-8000-000000000000",
+        "timestamp": 1767225600000,
+        "nonce": "AAECAwQFBgcICQoL",
+        "plaintext": "{\"transaction_idempotency_key\":\"order-000000000001\",\"receiver_number\":\"0790000000\",\"amount\":\"100\",\"currency\":\"AFN\"}",
+        "aad_hex": "00084d4c42502d342e31000773616e64626f7800034332530009706172746e65722d310010736573732d303030312d61626364656600086b65792d303030310004504f535400232f62702f6170692f76332f627573696e6573732d706172746e6572732f746f70757073002430303030303030302d303030302d343030302d383030302d3030303030303030303030300000019b76daa800",
+        "ciphertext": "aMHCYRrNRpV3zLrwqvCeQqzMcAdhEDxM0L_UGoRiWQwYwC3RPihG50a_Jsu0cz6ST-BaWJv0a4gWg3qyBRNfLq5SCOdmiwWMxKQE2s7xgMvAdbhSHmIpVwDtJC3PTSaDmdgJHZlDJheG8LUWgW7i_VcXXw",
+        "tag": "MjOYXHmeUcEUq_KZS6NMNA"
+      },
+      "response": {
+        "message_id": "00000000-0000-4000-9000-000000000000",
+        "timestamp": 1767225600005,
+        "status": 200,
+        "nonce": "ZGVmZ2hpamtsbW5v",
+        "plaintext": "{\"success\":true,\"code\":\"SUCCEEDED\",\"message\":\"ok\",\"data\":{\"transaction_idempotency_key\":\"order-000000000001\",\"operation\":\"TOPUP\",\"state\":\"SUCCEEDED\"}}",
+        "aad_hex": "00084d4c42502d342e31000773616e64626f7800035332430009706172746e65722d310010736573732d303030312d61626364656600086b65792d303030310004504f535400232f62702f6170692f76332f627573696e6573732d706172746e6572732f746f70757073002430303030303030302d303030302d343030302d393030302d3030303030303030303030300000019b76daa80500c8002430303030303030302d303030302d343030302d383030302d303030303030303030303030",
+        "ciphertext": "4ahR8h0o97tpVMVlH3ruxsA9lOApKYeq2VXI5jqAdOInkdAn7SfEc90bY2fTi2ceUt16c06KwGxH85cHHnFQ_YyjEuGtDikEHhAy-fvReyARxgmSU40vF7mAkdjHtOE5IzB4AcjWyR5QaBW8cw2H7LHjPCf1mo0uxDOznBIUYuT7t_iaTznQorrj9JauOCspxZQHlLgx",
+        "tag": "tXrlKD2JIZ0UY_rcL57ZZA"
+      }
+    },
+    {
+      "name": "status-202",
+      "context": {
+        "environment": "uat",
+        "partner_id": "partner-1",
+        "session_id": "sess-0001-abcdef",
+        "key_id": "key-0001",
+        "http_method": "POST",
+        "external_path": "/bp/api/v3/transactions/status"
+      },
+      "c2s_key": "EhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhI",
+      "s2c_key": "IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM",
+      "request": {
+        "message_id": "00000000-0000-4000-8000-000000000001",
+        "timestamp": 1767225600001,
+        "nonce": "AQIDBAUGBwgJCgsM",
+        "plaintext": "{\"transaction_idempotency_key\":\"order-000000000001\",\"operation\":\"TOPUP\"}",
+        "aad_hex": "00084d4c42502d342e31000375617400034332530009706172746e65722d310010736573732d303030312d61626364656600086b65792d303030310004504f5354001e2f62702f6170692f76332f7472616e73616374696f6e732f737461747573002430303030303030302d303030302d343030302d383030302d3030303030303030303030310000019b76daa801",
+        "ciphertext": "dZSguuT-hAmgXAM3qInn-5mnPGVvLacl6Zxc4pp1_0JQP2w8u0Z3ClR96-3NZVSCEiIrpUBW3TRzpN1k66TuNrLY9K278R14",
+        "tag": "7fV6OY_LBaGfpSTLxp017w"
+      },
+      "response": {
+        "message_id": "00000000-0000-4000-9000-000000000001",
+        "timestamp": 1767225600006,
+        "status": 202,
+        "nonce": "ZWZnaGlqa2xtbm9w",
+        "plaintext": "{\"success\":false,\"code\":\"UNKNOWN\",\"message\":\"pending\",\"data\":null}",
+        "aad_hex": "00084d4c42502d342e31000375617400035332430009706172746e65722d310010736573732d303030312d61626364656600086b65792d303030310004504f5354001e2f62702f6170692f76332f7472616e73616374696f6e732f737461747573002430303030303030302d303030302d343030302d393030302d3030303030303030303030310000019b76daa80600ca002430303030303030302d303030302d343030302d383030302d303030303030303030303031",
+        "ciphertext": "iHPr5UW2bwPbmZPV8uAn7kOrRPq4kyjJpZ9rYBxS527T2-sy1NObydsIElGYoFM2NhpMOnyQ_rXSULb0-Wa3DHu8",
+        "tag": "fWdPxMh-vMMnQ-3l0-MMsg"
+      }
+    },
+    {
+      "name": "balance-empty-utf8",
+      "context": {
+        "environment": "production",
+        "partner_id": "partner-1",
+        "session_id": "sess-0001-abcdef",
+        "key_id": "key-0001",
+        "http_method": "POST",
+        "external_path": "/bp/api/v3/business-partners/balance"
+      },
+      "c2s_key": "ExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExM",
+      "s2c_key": "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ",
+      "request": {
+        "message_id": "00000000-0000-4000-8000-000000000002",
+        "timestamp": 1767225600002,
+        "nonce": "AgMEBQYHCAkKCwwN",
+        "plaintext": "{}",
+        "aad_hex": "00084d4c42502d342e31000a70726f64756374696f6e00034332530009706172746e65722d310010736573732d303030312d61626364656600086b65792d303030310004504f535400242f62702f6170692f76332f627573696e6573732d706172746e6572732f62616c616e6365002430303030303030302d303030302d343030302d383030302d3030303030303030303030320000019b76daa802",
+        "ciphertext": "1zc",
+        "tag": "jQMs-0FT_7C_BBVPDAvOOA"
+      },
+      "response": {
+        "message_id": "00000000-0000-4000-9000-000000000002",
+        "timestamp": 1767225600007,
+        "status": 200,
+        "nonce": "ZmdoaWprbG1ub3Bx",
+        "plaintext": "{\"success\":true,\"code\":\"OK\",\"message\":\"\u0645\u0648\u0641\u0642\",\"data\":{\"balance\":\"12.50\",\"currency\":\"AFN\"}}",
+        "aad_hex": "00084d4c42502d342e31000a70726f64756374696f6e00035332430009706172746e65722d310010736573732d303030312d61626364656600086b65792d303030310004504f535400242f62702f6170692f76332f627573696e6573732d706172746e6572732f62616c616e6365002430303030303030302d303030302d343030302d393030302d3030303030303030303030320000019b76daa80700c8002430303030303030302d303030302d343030302d383030302d303030303030303030303032",
+        "ciphertext": "v2gcoBcswLgWlDCtVN14afkH6Bo5By8EMRYmF8O-uGa9JUb-tuAQjtxovcKgGWBVYlR2LY0xzabqYe83auQOwbJ_jnjeMiH1sKgVwaylHg2AoaRJcUpQpdarfwXo",
+        "tag": "n1aT-mvbgiNYvKfXZ7_sdg"
+      }
+    }
+  ],
+  "handshake": {
+    "environment": "sandbox",
+    "partner_id": "agent-1010001064",
+    "client_handshake_id": "6f1c2b9e-3d4a-4b5c-8d6e-7f8091a2b3c4",
+    "client_x25519_private_hex": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+    "server_x25519_private_hex": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+    "client_nonce_hex": "0000000000000000000000000000000011111111111111111111111111111111",
+    "server_nonce_hex": "2222222222222222222222222222222233333333333333333333333333333333",
+    "client_certificate_thumbprint_hex": "86ad9afb262bca8c5658105977d9035fd7371a429ea73c36f756e84770dc4356",
+    "session_id": "sess_TestVector0001",
+    "key_id": "k1.TestVector",
+    "server_identity": "mindlabs-bp",
+    "server_signing_kid": "bp-hs-test",
+    "issued_at": 1797760800,
+    "transcript_time": 1797760801,
+    "client_secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "expected": {
+      "client_ephemeral_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+      "server_ephemeral_public_key_hex": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+      "client_hello_signed_bytes_hex": "00154d4c42502d342e3120434c49454e545f48454c4c4f00084d4c42502d342e31000773616e64626f7800106167656e742d31303130303031303634002436663163326239652d336434612d346235632d386436652d3766383039316132623363340020000000000000000000000000000000001111111111111111111111111111111100208520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a002086ad9afb262bca8c5658105977d9035fd7371a429ea73c36f756e84770dc4356002d4d4c42502d342e312d5832353531392d45434453412d503235362d5348413235362d4145532d3235362d47434d000000006b27a720",
+      "transcript_bytes_hex": "00084d4c42502d342e31000773616e64626f7800106167656e742d31303130303031303634002436663163326239652d336434612d346235632d386436652d376638303931613262336334002086ad9afb262bca8c5658105977d9035fd7371a429ea73c36f756e84770dc43560020000000000000000000000000000000001111111111111111111111111111111100208520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a002022222222222222222222222222222222333333333333333333333333333333330020de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f0013736573735f54657374566563746f7230303031000d6b312e54657374566563746f72002d4d4c42502d342e312d5832353531392d45434453412d503235362d5348413235362d4145532d3235362d47434d000b6d696e646c6162732d6270000a62702d68732d74657374000000006b27a721",
+      "transcript_hash_hex": "8db965315a86c53eed0e1e8a050ec7c075022f088bcebe0b10d0fe312bfc5fa7",
+      "server_signed_bytes_hex": "001a4d4c42502d342e31205345525645525f5452414e53435249505400208db965315a86c53eed0e1e8a050ec7c075022f088bcebe0b10d0fe312bfc5fa7",
+      "shared_secret_hex": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+      "c2s_key_hex": "487b5ec9822ef5d21bee6aecb727e3760fe8518c48b24d81e3fd90d1aee192a5",
+      "s2c_key_hex": "438e2bbdfba69522858535b8747597fa62ec319be1680ff49157973120fc9fc1",
+      "confirm_client_key_hex": "66df82550b997bfcd4488df2812fb5ad3724258ac8f85cdb47f537626c48e99e",
+      "confirm_server_key_hex": "d1460bef737262796994381ab25cc7b4c2f73a2fc94f949ca2cd5b80e282a069",
+      "control_key_hex": "cb5b10e565164488d210ba259aa7d3394d156e25db41c099e3897f67a7895ac3",
+      "credential_proof_hex": "72d0c7ace2a74cfd089460b1fe1c1eeb7f6af0ba0fac07dfe385524d83a76f70",
+      "client_finish_hex": "ada7eae39ebb1a0ae22c0bac1736b1fce9f4ad09db3b264b665dc45b56eb8bff",
+      "server_finish_hex": "ee97111335c57ae8cf9156fa76c4efa3c6dae4dc0d1e1f119262c1d1e3ad56e6"
+    },
+    "note": "Fixed inputs; signatures are not included (ECDSA is randomized). Ephemeral public keys are derived from the private scalars (RFC 7748 \u00a76.1 test keys)."
+  }
+}

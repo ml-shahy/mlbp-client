@@ -1,0 +1,70 @@
+// Standalone build: this project is shared with partners and is NOT part of the monorepo.
+// Build: gradle build   (or from the monorepo root: ./gradlew -p clients/mlbp-client-java build)
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+}
+
+group = 'mls.mlbp'
+version = '0.1.0'
+
+java {
+    // Partners may still be on Java 17.
+    toolchain { languageVersion = JavaLanguageVersion.of(17) }
+    withSourcesJar()
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    api platform('org.springframework.boot:spring-boot-dependencies:3.3.1')
+    api 'com.fasterxml.jackson.core:jackson-databind'
+
+    // Optional: only needed for Spring Boot auto-configuration. The core client works without Spring.
+    compileOnly 'org.springframework.boot:spring-boot-autoconfigure'
+    annotationProcessor platform('org.springframework.boot:spring-boot-dependencies:3.3.1')
+    annotationProcessor 'org.springframework.boot:spring-boot-configuration-processor'
+
+    testImplementation 'org.springframework.boot:spring-boot-autoconfigure'
+    testImplementation 'org.springframework.boot:spring-boot-test'
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testImplementation 'org.assertj:assertj-core'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs += ['-parameters']
+}
+
+test {
+    useJUnitPlatform()
+    systemProperty 'mlbp.vectors', file('../test-vectors/mlbp-4.1-vectors.json').absolutePath
+}
+
+publishing {
+    publications {
+        maven(MavenPublication) { from components.java }
+    }
+}
+
+// mlbpsdk command line: one self-contained jar.  java -jar build/libs/mlbpsdk.jar --help
+tasks.register('sdkJar', Jar) {
+    group = 'build'
+    description = 'Builds build/libs/mlbpsdk.jar, the self-contained mlbpsdk command line tool.'
+    archiveFileName = 'mlbpsdk.jar'
+    manifest {
+        attributes 'Main-Class': 'mls.mlbp.client.cli.MlbpSdk',
+                'Implementation-Title': 'mlbpsdk',
+                'Implementation-Version': project.version
+    }
+    from sourceSets.main.output
+    dependsOn configurations.runtimeClasspath
+    from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }
+    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'META-INF/*.EC',
+            'module-info.class', 'META-INF/versions/*/module-info.class',
+            'mls/mlbp/client/spring/**', 'META-INF/spring/**', 'META-INF/spring-configuration-metadata.json'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+assemble.dependsOn sdkJar

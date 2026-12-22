@@ -1,0 +1,32 @@
+# Build outputs
+build/
+out/
+*.class
+*.jar
+
+# Gradle
+.gradle/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# Local secrets / settings
+mlbpsdk.properties
+mindlabs-cert/
+*.p12
+*.key
+!mlbp-client-java/src/test/resources/mindlabs/*.key
+!mlbp-client-java/src/test/resources/mindlabs/*.p12
+
+# Logs
+*.log

@@ -1,0 +1,10 @@
+#!/bin/sh
+# mlbpsdk launcher: finds mlbpsdk.jar next to this script, in ../lib, or in ../build/libs.
+here=$(cd "$(dirname "$0")" && pwd)
+for jar in "$here/mlbpsdk.jar" "$here/../lib/mlbpsdk.jar" "$here/../build/libs/mlbpsdk.jar"; do
+  if [ -f "$jar" ]; then
+    exec "${JAVA_HOME:+$JAVA_HOME/bin/}java" ${MLBPSDK_JAVA_OPTS} -jar "$jar" "$@"
+  fi
+done
+echo "mlbpsdk: mlbpsdk.jar not found (build it with: gradle sdkJar)" >&2
+exit 1
