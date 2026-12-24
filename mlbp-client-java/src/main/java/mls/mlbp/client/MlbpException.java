@@ -12,9 +12,12 @@ public class MlbpException extends RuntimeException {
     }
 
     /**
-     * Plaintext protocol rejection (before the server authenticated the request):
-     * the request was NOT processed. {@code code} is e.g. INVALID_REQUEST, UNAUTHORIZED,
-     * REPLAY_REJECTED, SESSION_RENEWAL_REQUIRED.
+     * Plaintext protocol rejection. BP sends these before it has authenticated the
+     * request, so a genuine one means the request was NOT processed, but the response
+     * itself is NOT authenticated (a proxy can produce one). Never treat it as a business
+     * outcome. For a top-up the client therefore raises {@link OutcomeUnknown} instead.
+     * {@code code} is e.g. INVALID_REQUEST, UNAUTHORIZED, REPLAY_REJECTED,
+     * SESSION_RENEWAL_REQUIRED.
      */
     public static class Protocol extends MlbpException {
         private final int httpStatus;
@@ -50,7 +53,8 @@ public class MlbpException extends RuntimeException {
     }
 
     /**
-     * No verified response after all retries (timeout, connection reset, 5xx). The
+     * No verified response after all retries (timeout, connection reset, 5xx), or an
+     * unauthenticated plaintext rejection of a top-up (see {@link #getCause()}). The
      * outcome is UNKNOWN: query transactionStatus with the same idempotency key, or
      * retry the top-up with the same key. Never with a new key.
      */

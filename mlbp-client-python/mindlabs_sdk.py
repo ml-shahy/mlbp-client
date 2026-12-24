@@ -249,6 +249,13 @@ class MindLabs:
             self._server_keys[kid] = k
 
         self._tmp = None
+        try:
+            self._load_client_identity(c)
+        except BaseException:
+            self.close()  # don't leave the unpacked p12 behind on a failed setup
+            raise
+
+    def _load_client_identity(self, c: MindLabsConfig) -> None:
         if c.p12_file:
             cert_file, key_file, key_password = self._unpack_p12(c.p12_file, c.p12_password)
         else:
@@ -270,6 +277,19 @@ class MindLabs:
                          connect_timeout=c.connect_timeout, read_timeout=c.read_timeout,
                          max_retries=c.max_retries, clock_skew_seconds=c.clock_skew_seconds)
 
+    def close(self) -> None:
+        """Deletes the temporary cert/key files unpacked from the p12. Open transaction units
+        keep working (their TLS context is already loaded); new connect() calls will fail."""
+        tmp, self._tmp = self._tmp, None
+        if tmp is not None:
+            tmp.cleanup()
+
+    def __enter__(self) -> "MindLabs":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
     def _unpack_p12(self, path: str, password: Optional[str]):
         with open(path, "rb") as f:
             key, cert, _ = pkcs12.load_key_and_certificates(f.read(), password.encode() if password else None)
@@ -288,6 +308,8 @@ class MindLabs:
 
     def connect(self, username: str, password: str) -> "MindLabsTransactionUnit":
         """Handshake + encrypted login. Raises MindLabsLoginError on a wrong username/password."""
+        if self.config.p12_file and self._tmp is None:
+            raise MlbpError("MindLabs was closed: create a new instance to connect")
         if not username or not password:
             raise ValueError("username and password are required")
         client = MlbpClient(self.config.base_url, self.config.environment, None, **self._tls)

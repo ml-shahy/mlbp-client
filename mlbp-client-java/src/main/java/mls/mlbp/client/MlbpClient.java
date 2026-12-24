@@ -20,6 +20,7 @@ import java.security.GeneralSecurityException;
 import java.time.Clock;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Pattern;
 
 /**
@@ -181,9 +182,10 @@ public class MlbpClient {
         }
         Exception last = null;
         boolean renewed = false;
+        boolean moneyMoving = TOPUP_PATH.equals(path);
         for (int attempt = 0; attempt <= config.maxRetries(); attempt++) {
             if (attempt > 0) {
-                sleep(config.retryBackoff().multipliedBy(1L << (attempt - 1)));
+                sleep(jittered(config.retryBackoff().multipliedBy(1L << (attempt - 1))));
             }
             MlbpSession session = sessions.current();
             try {
@@ -198,6 +200,12 @@ public class MlbpClient {
                 if (e.httpStatus() >= 500) {
                     last = e;
                     continue;
+                }
+                if (moneyMoving) {
+                    // A plaintext answer is not authenticated: anything between us and BP
+                    // (nginx, a proxy) could have produced it after forwarding the top-up.
+                    // It is never proof the instruction was not executed.
+                    throw new MlbpException.OutcomeUnknown(idempotencyKey, e);
                 }
                 throw e; // not processed; retrying the same bytes will not help
             } catch (RetryableServerError e) {
@@ -300,6 +308,15 @@ public class MlbpClient {
     }
 
     // ------------------------------------------------------------------ helpers
+
+    /** Full jitter on [base/2, base]: spreads retries from many partners after a shared outage. */
+    static java.time.Duration jittered(java.time.Duration base) {
+        long ms = base.toMillis();
+        if (ms <= 1) {
+            return base;
+        }
+        return java.time.Duration.ofMillis(ms / 2 + ThreadLocalRandom.current().nextLong(ms - ms / 2 + 1));
+    }
 
     /** Verified encrypted 5xx: safe to retry because the server deduplicates by idempotency key. */
     private static final class RetryableServerError extends RuntimeException {

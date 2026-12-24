@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import random
 import re
 import ssl
 import struct
@@ -62,7 +63,9 @@ class MlbpError(Exception):
 
 
 class MlbpProtocolError(MlbpError):
-    """Plaintext rejection before authentication: the request was NOT processed."""
+    """Plaintext rejection. A genuine one is sent before authentication (request NOT processed),
+    but the response itself is unauthenticated: never treat it as a business outcome. For a
+    top-up the client raises MlbpOutcomeUnknown instead (except SESSION_RENEWAL_REQUIRED)."""
 
     def __init__(self, http_status: int, code: str):
         super().__init__(f"MLBP protocol error {http_status} {code}")
@@ -255,15 +258,20 @@ class MlbpClient:
     def _call(self, path: str, payload: dict, idempotency_key: Optional[str]) -> MlbpResponse:
         plaintext = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         last: Optional[BaseException] = None
+        money_moving = path == TOPUP_PATH
         for attempt in range(self.max_retries + 1):
             if attempt:
-                time.sleep(self.retry_backoff * (2 ** (attempt - 1)))
+                time.sleep(_jittered(self.retry_backoff * (2 ** (attempt - 1))))
             try:
                 return self._exchange(path, plaintext)
             except MlbpProtocolError as e:
                 if e.http_status >= 500:
                     last = e
                     continue
+                if money_moving and e.code != "SESSION_RENEWAL_REQUIRED":
+                    # Plaintext is unauthenticated: a proxy could have answered after forwarding
+                    # the top-up. Never proof that it was not executed.
+                    raise MlbpOutcomeUnknown(idempotency_key, e) from e
                 raise
             except (_RetryableServerError, requests.ConnectionError, requests.Timeout) as e:
                 last = e
@@ -319,6 +327,11 @@ class MlbpClient:
         if status >= 500:
             raise _RetryableServerError(result.code)
         return result
+
+
+def _jittered(base: float) -> float:
+    """Uniform on [base/2, base]: spreads retries from many partners after a shared outage."""
+    return base / 2 + random.uniform(0, base / 2)
 
 
 def _require_key(key: str) -> None:

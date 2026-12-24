@@ -17,9 +17,11 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
 
 import mindlabs_sdk as sdk
+import mlbp_client
 from mlbp_client import (AadContext, MlbpProtocolError, MlbpSecurityError, b64, decrypt, encrypt, request_aad,
                          response_aad, unb64)
 
@@ -221,6 +223,33 @@ class MindLabsSdkTest(unittest.TestCase):
         self.assertEqual(self.server.handshakes, 2)
         self.assertEqual(self.server.logins, 2)
         self.assertEqual(self.server.topup_keys, ["order-000000000002"] * 2)
+
+    def test_plaintext_rejection_of_topup_is_outcome_unknown(self):
+        with self._connect(self._sdk()) as unit:
+            real = self.server.post
+            self.server.post = lambda *a, **kw: _Resp(400, {"error": "INVALID_REQUEST"})
+            with self.assertRaises(mlbp_client.MlbpOutcomeUnknown) as e:
+                unit.recharge("0790000000", 50, idempotency_key="order-000000000003")
+            self.assertEqual(e.exception.idempotency_key, "order-000000000003")
+            self.assertIsInstance(e.exception.__cause__, MlbpProtocolError)
+            self.server.post = real
+
+    def test_close_removes_unpacked_p12(self):
+        with open(self.key_file, "rb") as f:
+            key = serialization.load_pem_private_key(f.read(), None)
+        with open(self.cert_file, "rb") as f:
+            cert = x509.load_pem_x509_certificate(f.read())
+        p12 = os.path.join(self.dir.name, "client.p12")
+        with open(p12, "wb") as f:
+            f.write(pkcs12.serialize_key_and_certificates(b"c", key, cert, None,
+                                                          serialization.BestAvailableEncryption(b"pw")))
+        m = self._sdk(cert_file=None, key_file=None, p12_file=p12, p12_password="pw")
+        tmp = m._tmp.name
+        self.assertTrue(os.path.isdir(tmp))
+        m.close()
+        self.assertFalse(os.path.exists(tmp))
+        with self.assertRaises(sdk.MlbpError):
+            m.connect("acme-api", "s3cret-password")
 
     def test_wrong_password(self):
         with self.assertRaises(sdk.MindLabsLoginError) as e:

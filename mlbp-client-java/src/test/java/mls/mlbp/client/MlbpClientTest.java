@@ -120,6 +120,27 @@ class MlbpClientTest {
     }
 
     @Test
+    void plaintextRejectionOfTopupIsNotAuthoritative() {
+        // A proxy could answer 4xx after forwarding: the top-up outcome is unknown, not "rejected".
+        server.handler = req -> server.raw(400, "{\"error\":\"INVALID_REQUEST\"}");
+        assertThatThrownBy(() -> client.topup("order-000000000001", "0790000000", BigDecimal.TEN, null))
+                .isInstanceOf(MlbpException.OutcomeUnknown.class)
+                .satisfies(e -> {
+                    assertThat(((MlbpException.OutcomeUnknown) e).idempotencyKey()).isEqualTo("order-000000000001");
+                    assertThat(e.getCause()).isInstanceOf(MlbpException.Protocol.class);
+                });
+        assertThat(server.seen).hasSize(1);
+    }
+
+    @Test
+    void backoffJitterStaysWithinBounds() {
+        for (int i = 0; i < 200; i++) {
+            long ms = MlbpClient.jittered(Duration.ofMillis(400)).toMillis();
+            assertThat(ms).isBetween(200L, 400L);
+        }
+    }
+
+    @Test
     void statusSwappedByProxyFailsAuthentication() {
         // Server sealed a 4xx, something on the path rewrote it to 200.
         server.handler = req -> server.replyWithAadStatus(req, 200, 409, ok("FAILED_FINAL"));
