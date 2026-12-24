@@ -55,16 +55,28 @@ public class MlbpClient {
     private final HttpClient http;
     private final ObjectMapper json;
     private final Clock clock;
+    private final MlbpResilience.State resilience;
 
     public MlbpClient(MlbpClientConfig config, MlbpSessionProvider sessions) {
-        this(config, sessions, null, Clock.systemUTC());
+        this(config, sessions, MlbpResilience.defaults());
+    }
+
+    /** @param resilience retry budget, circuit breaker and Retry-After limits */
+    public MlbpClient(MlbpClientConfig config, MlbpSessionProvider sessions, MlbpResilience resilience) {
+        this(config, sessions, null, Clock.systemUTC(), resilience);
+    }
+
+    MlbpClient(MlbpClientConfig config, MlbpSessionProvider sessions, HttpClient http, Clock clock) {
+        this(config, sessions, http, clock, MlbpResilience.defaults());
     }
 
     /** @param http a preconfigured client (tests); null builds the default mTLS client */
-    MlbpClient(MlbpClientConfig config, MlbpSessionProvider sessions, HttpClient http, Clock clock) {
+    MlbpClient(MlbpClientConfig config, MlbpSessionProvider sessions, HttpClient http, Clock clock,
+               MlbpResilience resilience) {
         this.config = Objects.requireNonNull(config);
         this.sessions = Objects.requireNonNull(sessions);
         this.clock = clock;
+        this.resilience = new MlbpResilience.State(Objects.requireNonNull(resilience, "resilience"));
         this.json = new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         if (http != null) {
             this.http = http;
@@ -182,23 +194,65 @@ public class MlbpClient {
         }
         Exception last = null;
         boolean renewed = false;
+        boolean sent = false;
         boolean moneyMoving = TOPUP_PATH.equals(path);
+        MlbpResilience.Breaker breaker = resilience.breaker(path);
+        java.time.Duration serverWait = java.time.Duration.ZERO;
         for (int attempt = 0; attempt <= config.maxRetries(); attempt++) {
             if (attempt > 0) {
-                sleep(jittered(config.retryBackoff().multipliedBy(1L << (attempt - 1))));
+                if (!resilience.retryAllowed()) {
+                    break; // retry budget spent: stop adding load
+                }
+                java.time.Duration backoff = jittered(config.retryBackoff().multipliedBy(1L << (attempt - 1)));
+                sleep(serverWait.compareTo(backoff) > 0 ? serverWait : backoff);
+                serverWait = java.time.Duration.ZERO;
             }
-            MlbpSession session = sessions.current();
+            long wait = breaker.acquire(clock.millis());
+            if (wait > 0) {
+                MlbpException.CircuitOpen open = new MlbpException.CircuitOpen(path, java.time.Duration.ofMillis(wait));
+                if (!sent) {
+                    throw open; // nothing went out for this call
+                }
+                last = open;
+                break;
+            }
+            MlbpSession session = null;
+            boolean judged = false;
             try {
-                return exchange(session, path, plaintext, type);
+                session = sessions.current();
+                sent = true;
+                Response<T> r = exchange(session, path, plaintext, type);
+                judged = true;
+                breaker.onSuccess();
+                resilience.onVerifiedAnswer();
+                return r;
             } catch (MlbpException.Protocol e) {
+                judged = true;
+                if (e.httpStatus() == 429 || e.httpStatus() == 503 && e.retryAfter() != null) {
+                    breaker.release(); // overloaded, not broken
+                    resilience.onRetryableFailure();
+                    last = e;
+                    serverWait = e.retryAfter() == null ? java.time.Duration.ZERO : e.retryAfter();
+                    if (serverWait.compareTo(resilience.settings().maxRetryAfter()) > 0) {
+                        // Asked to wait longer than we hold a caller.
+                        if (moneyMoving) {
+                            throw new MlbpException.OutcomeUnknown(idempotencyKey, e);
+                        }
+                        throw e;
+                    }
+                    continue;
+                }
+                if (e.httpStatus() >= 500) {
+                    breaker.onFailure(clock.millis());
+                    resilience.onRetryableFailure();
+                    last = e;
+                    continue;
+                }
+                breaker.onSuccess(); // reachable and answering
                 if ("SESSION_RENEWAL_REQUIRED".equals(e.code()) && !renewed && sessions.canRenew()) {
                     sessions.invalidate(session);
                     renewed = true;
                     attempt--; // renewal is not a retry
-                    continue;
-                }
-                if (e.httpStatus() >= 500) {
-                    last = e;
                     continue;
                 }
                 if (moneyMoving) {
@@ -209,12 +263,23 @@ public class MlbpClient {
                 }
                 throw e; // not processed; retrying the same bytes will not help
             } catch (RetryableServerError e) {
+                judged = true;
+                breaker.onFailure(clock.millis());
+                resilience.onRetryableFailure();
                 last = e;
+                serverWait = e.retryAfter;
             } catch (IOException e) {
+                judged = true;
+                breaker.onFailure(clock.millis());
+                resilience.onRetryableFailure();
                 last = e;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new MlbpException.OutcomeUnknown(idempotencyKey, e);
+            } finally {
+                if (!judged) {
+                    breaker.release(); // e.g. Security: the probe slot must not leak
+                }
             }
         }
         throw new MlbpException.OutcomeUnknown(idempotencyKey, last);
@@ -252,11 +317,12 @@ public class MlbpClient {
                 .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(env)))
                 .build();
         HttpResponse<byte[]> response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
-        return open(ctx, s, messageId, response.statusCode(), response.body(), type);
+        return open(ctx, s, messageId, response.statusCode(), response.body(), type,
+                retryAfter(response.headers().firstValue("Retry-After").orElse(null)));
     }
 
     private <T> Response<T> open(MlbpCrypto.AadContext ctx, MlbpSession s, String requestMessageId,
-                                 int status, byte[] body, Class<T> type) {
+                                 int status, byte[] body, Class<T> type, java.time.Duration retryAfter) {
         JsonNode node;
         try {
             node = json.readTree(body);
@@ -266,7 +332,7 @@ public class MlbpClient {
         if (node == null || !node.isObject() || !node.has("ciphertext")) {
             // Plaintext: protocol rejection from BP, or an error page from a proxy.
             String code = node != null && node.hasNonNull("error") ? node.get("error").asText() : "HTTP_" + status;
-            throw new MlbpException.Protocol(status, code);
+            throw new MlbpException.Protocol(status, code, retryAfter);
         }
         try {
             if (!MlbpCrypto.VERSION.equals(text(node, "protocol_version"))
@@ -297,7 +363,7 @@ public class MlbpClient {
             Response<T> result = new Response<>(status, b.path("success").asBoolean(),
                     text(b, "code"), text(b, "message"), typed);
             if (status >= 500) {
-                throw new RetryableServerError(result.code());
+                throw new RetryableServerError(result.code(), retryAfter);
             }
             return result;
         } catch (GeneralSecurityException e) {
@@ -320,9 +386,25 @@ public class MlbpClient {
 
     /** Verified encrypted 5xx: safe to retry because the server deduplicates by idempotency key. */
     private static final class RetryableServerError extends RuntimeException {
-        RetryableServerError(String code) {
+        final java.time.Duration retryAfter;
+
+        RetryableServerError(String code, java.time.Duration retryAfter) {
             super(code, null, false, false);
+            this.retryAfter = retryAfter == null ? java.time.Duration.ZERO : retryAfter;
         }
+    }
+
+    /** Retry-After in delta-seconds; an HTTP-date or junk is ignored. */
+    static java.time.Duration retryAfter(String header) {
+        if (header == null || !header.trim().matches("[0-9]{1,6}")) {
+            return null;
+        }
+        return java.time.Duration.ofSeconds(Long.parseLong(header.trim()));
+    }
+
+    /** Visible for tests. */
+    MlbpResilience.State resilience() {
+        return resilience;
     }
 
     static String wholeAfn(BigDecimal amount) {

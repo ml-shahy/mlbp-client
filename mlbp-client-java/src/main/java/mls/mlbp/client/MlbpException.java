@@ -23,10 +23,22 @@ public class MlbpException extends RuntimeException {
         private final int httpStatus;
         private final String code;
 
+        private final java.time.Duration retryAfter;
+
         public Protocol(int httpStatus, String code) {
+            this(httpStatus, code, null);
+        }
+
+        public Protocol(int httpStatus, String code, java.time.Duration retryAfter) {
             super("MLBP protocol error " + httpStatus + " " + code);
             this.httpStatus = httpStatus;
             this.code = code;
+            this.retryAfter = retryAfter;
+        }
+
+        /** The Retry-After the response carried (429 RATE_LIMITED, 503), or null. */
+        public java.time.Duration retryAfter() {
+            return retryAfter;
         }
 
         public int httpStatus() {
@@ -68,6 +80,30 @@ public class MlbpException extends RuntimeException {
 
         public String idempotencyKey() {
             return idempotencyKey;
+        }
+    }
+
+    /**
+     * Not sent: this endpoint failed repeatedly and the client is holding calls back
+     * (see {@link MlbpResilience}). Nothing reached the server for this call, so a
+     * top-up can be resent later with the SAME idempotency key.
+     */
+    public static class CircuitOpen extends MlbpException {
+        private final String path;
+        private final java.time.Duration retryIn;
+
+        public CircuitOpen(String path, java.time.Duration retryIn) {
+            super("MLBP endpoint " + path + " unavailable (circuit open); retry in " + retryIn.toMillis() + " ms");
+            this.path = path;
+            this.retryIn = retryIn;
+        }
+
+        public String path() {
+            return path;
+        }
+
+        public java.time.Duration retryIn() {
+            return retryIn;
         }
     }
 }

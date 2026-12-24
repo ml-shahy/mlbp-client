@@ -31,6 +31,18 @@ and the [Integration Guide](mlbp-client-java/docs/INTEGRATION_GUIDE.md).
   see [mlbp-client-java/README.md](mlbp-client-java/README.md).
 - **Python:** see [mlbp-client-python/README.md](mlbp-client-python/README.md).
 
+Both SDKs throttle themselves during an outage. Each endpoint has a circuit breaker: after 5
+failures in a row it fails fast for 30 s with `CircuitOpen`, and nothing is sent. Retries stop
+once failures use up the retry budget. A `Retry-After` header on 429 (or 503) is honored. If a
+top-up is cut off this way, the SDK raises `OutcomeUnknown`. Then ask `transaction_status` with
+the same idempotency key. Tune these with `MlbpResilience` (Java) or `Resilience` (Python).
+
+**Client key in an HSM:**
+- **Java:** `MindLabsConfig.builder().pkcs11(config, pin, alias)` or `clientKeyStore(keyStore, pin, alias)`.
+- **Python:** `MindLabsConfig(signer=Pkcs11Signer.open(...), ssl_context=...)`.
+
+The key never leaves the token.
+
 ## Implementing in another language
 
 Read [implementation.md](implementation.md): the language-agnostic MLBP-4.1 SDK implementation

@@ -15,12 +15,8 @@ import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.Signature;
-import java.security.interfaces.ECKey;
-import java.security.interfaces.RSAKey;
 import java.security.interfaces.XECPublicKey;
-import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.NamedParameterSpec;
-import java.security.spec.PSSParameterSpec;
 import java.security.spec.XECPrivateKeySpec;
 import java.security.spec.XECPublicKeySpec;
 import java.util.Arrays;
@@ -108,15 +104,7 @@ public final class MlbpHandshake {
     }
 
     static Signature partnerSignature(Key key) throws GeneralSecurityException {
-        if (key instanceof ECKey) {
-            return Signature.getInstance("SHA256withECDSA");
-        }
-        if (key instanceof RSAKey) {
-            Signature s = Signature.getInstance("RSASSA-PSS");
-            s.setParameter(new PSSParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, 32, 1));
-            return s;
-        }
-        throw new GeneralSecurityException("client key must be EC or RSA, not " + key.getAlgorithm());
+        return MlbpClientSigner.algorithm(key);
     }
 
     public static boolean verifyServer(PublicKey serverKey, byte[] th, byte[] signature) {

@@ -83,9 +83,25 @@ public record MlbpClientConfig(URI baseUrl, String environment, SSLContext sslCo
 
     /** TLS 1.3 context from loaded key stores; trustStore null means the JVM default trust store. */
     public static SSLContext mtlsContext(KeyStore ks, char[] keyStorePassword, KeyStore trustStore) {
+        return mtlsContext(ks, keyStorePassword, null, trustStore);
+    }
+
+    /**
+     * As above, presenting only the key entry {@code alias} (null: let JSSE choose), so a
+     * token or store holding other keys never offers the wrong certificate.
+     */
+    public static SSLContext mtlsContext(KeyStore ks, char[] keyStorePassword, String alias, KeyStore trustStore) {
         try {
             KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             kmf.init(ks, keyStorePassword);
+            javax.net.ssl.KeyManager[] kms = kmf.getKeyManagers();
+            if (alias != null) {
+                for (int i = 0; i < kms.length; i++) {
+                    if (kms[i] instanceof javax.net.ssl.X509KeyManager x) {
+                        kms[i] = new FixedAliasKeyManager(x, alias);
+                    }
+                }
+            }
 
             TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             if (trustStore != null) {
@@ -94,10 +110,73 @@ public record MlbpClientConfig(URI baseUrl, String environment, SSLContext sslCo
                 tmf.init((KeyStore) null);
             }
             SSLContext ctx = SSLContext.getInstance("TLSv1.3");
-            ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
+            ctx.init(kms, tmf.getTrustManagers(), null);
             return ctx;
         } catch (Exception e) {
             throw new IllegalStateException("could not build mTLS context", e);
+        }
+    }
+
+    /** Offers one key entry only. */
+    static final class FixedAliasKeyManager extends javax.net.ssl.X509ExtendedKeyManager {
+        private final javax.net.ssl.X509KeyManager delegate;
+        private final String alias;
+
+        FixedAliasKeyManager(javax.net.ssl.X509KeyManager delegate, String alias) {
+            this.delegate = delegate;
+            this.alias = alias;
+        }
+
+        private String pick(String[] keyTypes) {
+            java.security.PrivateKey k = delegate.getPrivateKey(alias);
+            if (k == null) {
+                return null;
+            }
+            if (keyTypes == null) {
+                return alias;
+            }
+            for (String t : keyTypes) {
+                if (t.equals(k.getAlgorithm()) || t.startsWith(k.getAlgorithm() + "_")) {
+                    return alias;
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public String chooseClientAlias(String[] keyType, java.security.Principal[] issuers, java.net.Socket socket) {
+            return pick(keyType);
+        }
+
+        @Override
+        public String chooseEngineClientAlias(String[] keyType, java.security.Principal[] issuers,
+                                              javax.net.ssl.SSLEngine engine) {
+            return pick(keyType);
+        }
+
+        @Override
+        public String[] getClientAliases(String keyType, java.security.Principal[] issuers) {
+            return pick(new String[]{keyType}) == null ? null : new String[]{alias};
+        }
+
+        @Override
+        public String chooseServerAlias(String keyType, java.security.Principal[] issuers, java.net.Socket socket) {
+            return null;
+        }
+
+        @Override
+        public String[] getServerAliases(String keyType, java.security.Principal[] issuers) {
+            return null;
+        }
+
+        @Override
+        public java.security.cert.X509Certificate[] getCertificateChain(String a) {
+            return alias.equals(a) ? delegate.getCertificateChain(a) : null;
+        }
+
+        @Override
+        public java.security.PrivateKey getPrivateKey(String a) {
+            return alias.equals(a) ? delegate.getPrivateKey(a) : null;
         }
     }
 }

@@ -158,7 +158,7 @@ public final class HandshakeSessionProvider implements MlbpSessionProvider {
         byte[] thumb = config.certificateThumbprint();
         String hsId = UUID.randomUUID().toString();
         long issuedAt = client.clock().millis() / 1000;
-        byte[] sig = MlbpHandshake.signClientHello(config.signingKey(), MlbpHandshake.clientHelloSignedBytes(env,
+        byte[] sig = config.signer().sign(MlbpHandshake.clientHelloSignedBytes(env,
                 partner, hsId, nonce, epk, thumb, MlbpHandshake.SUITE, issuedAt));
 
         ObjectNode hello = client.json().createObjectNode();

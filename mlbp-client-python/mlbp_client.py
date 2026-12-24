@@ -30,6 +30,7 @@ import random
 import re
 import ssl
 import struct
+import threading
 import sys
 import time
 import uuid
@@ -67,9 +68,10 @@ class MlbpProtocolError(MlbpError):
     but the response itself is unauthenticated: never treat it as a business outcome. For a
     top-up the client raises MlbpOutcomeUnknown instead (except SESSION_RENEWAL_REQUIRED)."""
 
-    def __init__(self, http_status: int, code: str):
+    def __init__(self, http_status: int, code: str, retry_after: Optional[float] = None):
         super().__init__(f"MLBP protocol error {http_status} {code}")
         self.http_status, self.code = http_status, code
+        self.retry_after = retry_after  # seconds from Retry-After (429, 503), or None
 
 
 class MlbpSecurityError(MlbpError):
@@ -84,8 +86,105 @@ class MlbpOutcomeUnknown(MlbpError):
         self.idempotency_key = idempotency_key
 
 
+class MlbpCircuitOpen(MlbpError):
+    """Not sent: this endpoint failed repeatedly and the client is holding calls back.
+    Nothing reached the server for this call, so a top-up can be resent later with the
+    SAME idempotency key."""
+
+    def __init__(self, path: str, retry_in: float):
+        super().__init__(f"MLBP endpoint {path} unavailable (circuit open); retry in {retry_in:.1f}s")
+        self.path, self.retry_in = path, retry_in
+
+
 class _RetryableServerError(Exception):
-    pass
+    def __init__(self, code, retry_after: Optional[float] = None):
+        super().__init__(code)
+        self.retry_after = retry_after or 0.0
+
+
+# --------------------------------------------------------------------------- resilience
+
+@dataclass(frozen=True)
+class Resilience:
+    """Client-side load shedding; only decides whether to SEND, never how to read an answer.
+
+    Retry budget (token bucket, as in gRPC retry throttling): each retryable failure costs a
+    token, each verified answer earns token_ratio; retries only while more than half remain.
+    Circuit breaker per endpoint: failure_threshold consecutive transport errors or 5xx open
+    it for open_seconds, then one probe goes out. A 429 (or a 503 with Retry-After) is retried
+    no sooner than asked; waits over max_retry_after seconds are not retried."""
+    failure_threshold: int = 5
+    open_seconds: float = 30.0
+    max_tokens: float = 10.0
+    token_ratio: float = 0.1
+    max_retry_after: float = 30.0
+
+    def __post_init__(self):
+        if not 1 <= self.failure_threshold <= 100:
+            raise ValueError("failure_threshold must be 1..100")
+        if not (1 <= self.max_tokens <= 1000 and 0 < self.token_ratio <= self.max_tokens):
+            raise ValueError("bad retry budget")
+
+
+class _Breaker:
+    def __init__(self, settings: Resilience):
+        self._s, self._lock = settings, threading.Lock()
+        self.state, self._failures, self._opened_at, self._probe = "CLOSED", 0, 0.0, False
+
+    def acquire(self, now: float) -> float:
+        """0 if the call may go out, else seconds until it might."""
+        with self._lock:
+            if self.state == "CLOSED":
+                return 0.0
+            if self.state == "OPEN":
+                wait = self._opened_at + self._s.open_seconds - now
+                if wait > 0:
+                    return wait
+                self.state, self._probe = "HALF_OPEN", True
+                return 0.0
+            if self._probe:
+                return max(0.001, self._s.open_seconds / 10)
+            self._probe = True
+            return 0.0
+
+    def success(self) -> None:
+        with self._lock:
+            self.state, self._failures, self._probe = "CLOSED", 0, False
+
+    def failure(self, now: float) -> None:
+        with self._lock:
+            self._probe = False
+            self._failures += 1
+            if self.state == "HALF_OPEN" or self._failures >= self._s.failure_threshold:
+                self.state, self._opened_at = "OPEN", now
+
+    def release(self) -> None:
+        with self._lock:
+            self._probe = False
+
+
+class _Budget:
+    def __init__(self, settings: Resilience):
+        self._s, self._lock, self.tokens = settings, threading.Lock(), settings.max_tokens
+
+    def retry_allowed(self) -> bool:
+        with self._lock:
+            return self.tokens > self._s.max_tokens / 2
+
+    def failure(self) -> None:
+        with self._lock:
+            self.tokens = max(0.0, self.tokens - 1)
+
+    def success(self) -> None:
+        with self._lock:
+            self.tokens = min(self._s.max_tokens, self.tokens + self._s.token_ratio)
+
+
+def _retry_after(header: Optional[str]) -> Optional[float]:
+    """Retry-After in delta-seconds; an HTTP-date or junk is ignored."""
+    if header is None or not re.fullmatch(r"[0-9]{1,6}", header.strip()):
+        return None
+    return float(header.strip())
 
 
 # --------------------------------------------------------------------------- wire primitives
@@ -195,10 +294,15 @@ def new_idempotency_key() -> str:
 
 class MlbpClient:
     def __init__(self, base_url: str, environment: str, session: Optional[MlbpSession], *,
-                 cert_file: str, key_file: str, ca_file: Optional[str] = None,
+                 cert_file: Optional[str] = None, key_file: Optional[str] = None, ca_file: Optional[str] = None,
                  key_password: Optional[str] = None, connect_timeout: float = 5.0,
                  read_timeout: float = 30.0, max_retries: int = 2, retry_backoff: float = 0.5,
-                 clock_skew_seconds: int = 120):
+                 clock_skew_seconds: int = 120, resilience: Optional[Resilience] = None,
+                 ssl_context: Optional[ssl.SSLContext] = None):
+        """ssl_context: a context you built that already holds the client certificate and key,
+        e.g. one whose key lives in an HSM (OpenSSL pkcs11 provider). It must verify the
+        server (CERT_REQUIRED + check_hostname); TLS 1.3 is enforced on it. cert_file,
+        key_file and ca_file are then ignored."""
         if not base_url.startswith("https://") or re.search(r"https://[^/]+/.", base_url) or "?" in base_url:
             raise ValueError("base_url must be https://host[:port] with no path (the path is bound into the AAD)")
         if environment not in ENVIRONMENTS:
@@ -214,10 +318,22 @@ class MlbpClient:
         self.timeout = (connect_timeout, read_timeout)
         self.max_retries, self.retry_backoff = max_retries, retry_backoff
         self.clock_skew_ms = clock_skew_seconds * 1000
+        self.resilience = resilience or Resilience()
+        self._budget = _Budget(self.resilience)
+        self._breakers: dict[str, _Breaker] = {}
+        self._breakers_lock = threading.Lock()
+        self._now = time.monotonic  # overridable in tests
 
-        ctx = ssl.create_default_context(cafile=ca_file)  # hostname + chain verification on
+        if ssl_context is not None:
+            if ssl_context.verify_mode != ssl.CERT_REQUIRED or not ssl_context.check_hostname:
+                raise ValueError("ssl_context must verify the server: CERT_REQUIRED and check_hostname")
+            ctx = ssl_context
+        else:
+            if not (cert_file and key_file):
+                raise ValueError("cert_file + key_file (or ssl_context) are required")
+            ctx = ssl.create_default_context(cafile=ca_file)  # hostname + chain verification on
+            ctx.load_cert_chain(cert_file, key_file, password=key_password)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        ctx.load_cert_chain(cert_file, key_file, password=key_password)
         self._http = requests.Session()
         self._http.trust_env = False  # no surprise proxies rewriting the path
         self._http.mount("https://", _Tls13Adapter(ctx))
@@ -255,26 +371,72 @@ class MlbpClient:
 
     # ----------------------------------------------------------------- transport
 
+    def _breaker(self, path: str) -> _Breaker:
+        with self._breakers_lock:
+            return self._breakers.setdefault(path, _Breaker(self.resilience))
+
     def _call(self, path: str, payload: dict, idempotency_key: Optional[str]) -> MlbpResponse:
         plaintext = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         last: Optional[BaseException] = None
         money_moving = path == TOPUP_PATH
+        breaker = self._breaker(path)
+        sent = False
+        server_wait = 0.0
         for attempt in range(self.max_retries + 1):
             if attempt:
-                time.sleep(_jittered(self.retry_backoff * (2 ** (attempt - 1))))
+                if not self._budget.retry_allowed():
+                    break  # retry budget spent: stop adding load
+                time.sleep(max(server_wait, _jittered(self.retry_backoff * (2 ** (attempt - 1)))))
+                server_wait = 0.0
+            wait = breaker.acquire(self._now())
+            if wait > 0:
+                if not sent:
+                    raise MlbpCircuitOpen(path, wait)  # nothing went out for this call
+                last = MlbpCircuitOpen(path, wait)
+                break
+            judged = False
             try:
-                return self._exchange(path, plaintext)
+                sent = True
+                r = self._exchange(path, plaintext)
+                judged = True
+                breaker.success()
+                self._budget.success()
+                return r
             except MlbpProtocolError as e:
+                judged = True
+                if e.http_status == 429 or (e.http_status == 503 and e.retry_after is not None):
+                    breaker.release()  # overloaded, not broken
+                    self._budget.failure()
+                    last, server_wait = e, e.retry_after or 0.0
+                    if server_wait > self.resilience.max_retry_after:
+                        if money_moving:
+                            raise MlbpOutcomeUnknown(idempotency_key, e) from e
+                        raise
+                    continue
                 if e.http_status >= 500:
+                    breaker.failure(self._now())
+                    self._budget.failure()
                     last = e
                     continue
+                breaker.success()  # reachable and answering
                 if money_moving and e.code != "SESSION_RENEWAL_REQUIRED":
                     # Plaintext is unauthenticated: a proxy could have answered after forwarding
                     # the top-up. Never proof that it was not executed.
                     raise MlbpOutcomeUnknown(idempotency_key, e) from e
                 raise
-            except (_RetryableServerError, requests.ConnectionError, requests.Timeout) as e:
+            except _RetryableServerError as e:
+                judged = True
+                breaker.failure(self._now())
+                self._budget.failure()
+                last, server_wait = e, e.retry_after
+            except (requests.ConnectionError, requests.Timeout) as e:
+                judged = True
+                breaker.failure(self._now())
+                self._budget.failure()
                 last = e
+            finally:
+                if not judged:
+                    breaker.release()  # e.g. security error: the probe slot must not leak
         raise MlbpOutcomeUnknown(idempotency_key, last)
 
     def _exchange(self, path: str, plaintext: bytes) -> MlbpResponse:
@@ -293,16 +455,18 @@ class MlbpClient:
         }
         resp = self._http.post(self.base_url + path, json=envelope, timeout=self.timeout, allow_redirects=False,
                                headers={"Authorization": "Bearer " + s.access_token, "Accept": "application/json"})
-        return self._open(ctx, message_id, resp.status_code, resp.content)
+        return self._open(ctx, message_id, resp.status_code, resp.content,
+                          _retry_after(resp.headers.get("Retry-After")))
 
-    def _open(self, ctx: AadContext, request_message_id: str, status: int, body: bytes) -> MlbpResponse:
+    def _open(self, ctx: AadContext, request_message_id: str, status: int, body: bytes,
+              retry_after: Optional[float] = None) -> MlbpResponse:
         try:
             node = json.loads(body)
         except ValueError:
             node = None
         if not isinstance(node, dict) or "ciphertext" not in node:
             code = node.get("error") if isinstance(node, dict) and node.get("error") else f"HTTP_{status}"
-            raise MlbpProtocolError(status, code)
+            raise MlbpProtocolError(status, code, retry_after)
         s = self.session
         if (node.get("protocol_version") != VERSION or node.get("session_id") != s.session_id
                 or node.get("key_id") != s.key_id or node.get("response_to_message_id") != request_message_id):
@@ -325,7 +489,7 @@ class MlbpClient:
             raise MlbpSecurityError("malformed response") from e
         result = MlbpResponse(status, bool(b.get("success")), b.get("code"), b.get("message"), b.get("data"))
         if status >= 500:
-            raise _RetryableServerError(result.code)
+            raise _RetryableServerError(result.code, retry_after)
         return result
 
 

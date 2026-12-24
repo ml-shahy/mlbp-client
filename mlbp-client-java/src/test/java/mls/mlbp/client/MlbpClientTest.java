@@ -203,6 +203,121 @@ class MlbpClientTest {
         }
     }
 
+    // ------------------------------------------------------------------ resilience
+
+    /** Settable clock for breaker timing; stays within the response skew window. */
+    static final class TestClock extends Clock {
+        long offset;
+        public java.time.ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+        public Clock withZone(java.time.ZoneId z) { return this; }
+        public java.time.Instant instant() { return java.time.Instant.ofEpochMilli(System.currentTimeMillis() + offset); }
+    }
+
+    private MlbpClient clientWith(int maxRetries, MlbpResilience resilience, Clock clock) throws Exception {
+        MlbpClientConfig config = new MlbpClientConfig(URI.create("https://bp.example.test"), "sandbox",
+                SSLContext.getDefault(), null, null, maxRetries, Duration.ofMillis(1), null);
+        return new MlbpClient(config, new MlbpSessionProvider.Static(SESSION), server, clock, resilience);
+    }
+
+    @Test
+    void rateLimitedIsRetriedAfterRetryAfter() {
+        List<Integer> calls = new ArrayList<>();
+        server.handler = req -> {
+            calls.add(1);
+            return calls.size() == 1
+                    ? server.raw(429, "<html>429</html>", Map.of("Retry-After", List.of("0")))
+                    : server.reply(req, 200, ok("SUCCEEDED"));
+        };
+        Response<TransactionResult> r = client.topup("order-000000000001", "0790000000", BigDecimal.TEN, null);
+        assertThat(r.data().state()).isEqualTo("SUCCEEDED");
+        assertThat(server.seen).hasSize(2);
+    }
+
+    @Test
+    void retryAfterLongerThanLimitIsNotWaitedFor() {
+        server.handler = req -> server.raw(429, "{\"error\":\"RATE_LIMITED\"}", Map.of("Retry-After", List.of("120")));
+        assertThatThrownBy(() -> client.balance())
+                .isInstanceOf(MlbpException.Protocol.class)
+                .satisfies(e -> assertThat(((MlbpException.Protocol) e).retryAfter()).isEqualTo(Duration.ofSeconds(120)));
+        assertThatThrownBy(() -> client.topup("order-000000000001", "0790000000", BigDecimal.TEN, null))
+                .isInstanceOf(MlbpException.OutcomeUnknown.class);
+        assertThat(server.seen).hasSize(2);
+    }
+
+    @Test
+    void retryAfterParsing() {
+        assertThat(MlbpClient.retryAfter("3")).isEqualTo(Duration.ofSeconds(3));
+        assertThat(MlbpClient.retryAfter(" 10 ")).isEqualTo(Duration.ofSeconds(10));
+        assertThat(MlbpClient.retryAfter("Wed, 21 Oct 2026 07:28:00 GMT")).isNull();
+        assertThat(MlbpClient.retryAfter("-1")).isNull();
+        assertThat(MlbpClient.retryAfter(null)).isNull();
+    }
+
+    @Test
+    void breakerOpensFailsFastWithoutSendingThenProbes() throws Exception {
+        TestClock clock = new TestClock();
+        MlbpClient c = clientWith(0, new MlbpResilience(3, Duration.ofSeconds(30), 10, 0.1, Duration.ofSeconds(30)),
+                clock);
+        server.handler = req -> {
+            throw new UncheckedIo(new IOException("connection refused"));
+        };
+        for (int i = 0; i < 3; i++) {
+            assertThatThrownBy(c::balance).isInstanceOf(MlbpException.OutcomeUnknown.class);
+        }
+        assertThat(server.seen).hasSize(3);
+
+        // Open: nothing is sent, and the caller learns that for certain.
+        assertThatThrownBy(() -> c.topup("order-000000000001", "0790000000", BigDecimal.TEN, null))
+                .isInstanceOf(MlbpException.OutcomeUnknown.class); // other endpoint: still closed, sent
+        assertThat(server.seen).hasSize(4);
+        assertThatThrownBy(c::balance)
+                .isInstanceOf(MlbpException.CircuitOpen.class)
+                .satisfies(e -> assertThat(((MlbpException.CircuitOpen) e).retryIn()).isPositive());
+        assertThat(server.seen).hasSize(4);
+
+        // After open-duration one probe goes out; a failed probe reopens at once.
+        clock.offset = 31_000;
+        assertThatThrownBy(c::balance).isInstanceOf(MlbpException.OutcomeUnknown.class);
+        assertThat(server.seen).hasSize(5);
+        assertThatThrownBy(c::balance).isInstanceOf(MlbpException.CircuitOpen.class);
+
+        // A successful probe closes it.
+        clock.offset = 62_000;
+        server.handler = req -> server.reply(req, 200, "{\"success\":true,\"code\":\"OK\",\"data\":null}");
+        c.balance();
+        c.balance();
+        assertThat(server.seen).hasSize(7);
+    }
+
+    @Test
+    void breakerTripDuringRetriesIsOutcomeUnknownForTopup() throws Exception {
+        MlbpClient c = clientWith(3, new MlbpResilience(2, Duration.ofSeconds(30), 100, 0.1, Duration.ofSeconds(30)),
+                Clock.systemUTC());
+        server.handler = req -> server.reply(req, 503, ok("SERVICE_UNAVAILABLE"));
+        assertThatThrownBy(() -> c.topup("order-000000000001", "0790000000", BigDecimal.TEN, null))
+                .isInstanceOf(MlbpException.OutcomeUnknown.class)
+                .hasCauseInstanceOf(MlbpException.CircuitOpen.class);
+        assertThat(server.seen).hasSize(2);
+    }
+
+    @Test
+    void retryBudgetStopsRetriesDuringOutage() throws Exception {
+        MlbpClient c = clientWith(5, new MlbpResilience(100, Duration.ofSeconds(30), 4, 0.5, Duration.ofSeconds(30)),
+                Clock.systemUTC());
+        server.handler = req -> server.reply(req, 503, ok("SERVICE_UNAVAILABLE"));
+        assertThatThrownBy(() -> c.topup("order-000000000001", "0790000000", BigDecimal.TEN, null))
+                .isInstanceOf(MlbpException.OutcomeUnknown.class);
+        // tokens 4 -> 3 -> 2: a retry needs more than half (2), so only two attempts.
+        assertThat(server.seen).hasSize(2);
+
+        // Successes refill the budget.
+        server.handler = req -> server.reply(req, 200, ok("SUCCEEDED"));
+        for (int i = 0; i < 4; i++) {
+            c.transactionStatus("order-000000000001");
+        }
+        assertThat(c.resilience().tokens()).isEqualTo(4.0);
+    }
+
     static final class FakeServer extends HttpClient {
         final List<Seen> seen = new ArrayList<>();
         Function<HttpRequest, HttpResponse<byte[]>> handler;
@@ -273,13 +388,17 @@ class MlbpClientTest {
         }
 
         HttpResponse<byte[]> raw(int status, String body) {
+            return raw(status, body, Map.of());
+        }
+
+        HttpResponse<byte[]> raw(int status, String body, Map<String, List<String>> headers) {
             HttpRequest req = current;
             byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
             return new HttpResponse<>() {
                 public int statusCode() { return status; }
                 public HttpRequest request() { return req; }
                 public Optional<HttpResponse<byte[]>> previousResponse() { return Optional.empty(); }
-                public HttpHeaders headers() { return HttpHeaders.of(Map.of(), (a, b) -> true); }
+                public HttpHeaders headers() { return HttpHeaders.of(headers, (a, b) -> true); }
                 public byte[] body() { return bytes; }
                 public Optional<SSLSession> sslSession() { return Optional.empty(); }
                 public URI uri() { return req.uri(); }

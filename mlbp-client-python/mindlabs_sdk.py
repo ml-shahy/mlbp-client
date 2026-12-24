@@ -35,6 +35,7 @@ import hmac
 import json
 import os
 import re
+import ssl
 import stat
 import sys
 import tempfile
@@ -175,6 +176,97 @@ def _sign_partner(key, data: bytes) -> bytes:
     raise ValueError("client key must be EC or RSA")
 
 
+def _verify_partner(public_key, signature: bytes, data: bytes) -> None:
+    """Raises InvalidSignature unless `signature` is a partner signature over `data`."""
+    if isinstance(public_key, ec.EllipticCurvePublicKey):
+        public_key.verify(signature, data, ec.ECDSA(hashes.SHA256()))
+    elif isinstance(public_key, rsa.RSAPublicKey):
+        public_key.verify(signature, data, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32),
+                          hashes.SHA256())
+    else:
+        raise ValueError("client key must be EC or RSA")
+
+
+# =========================================================================== signers
+
+class ClientSigner:
+    """Makes the ClientHello signature with the client certificate's private key.
+
+    Implement both methods to keep the key in an HSM, a smart card or a signing service:
+      public_key() -> the certificate's public key (a `cryptography` public key)
+      sign(data)   -> EC: DER ECDSA over SHA-256; RSA: RSASSA-PSS, SHA-256, MGF1-SHA-256, salt 32
+    mTLS needs the same key: pass MindLabsConfig.ssl_context built on it (see Pkcs11Signer).
+    """
+
+    def public_key(self):
+        raise NotImplementedError
+
+    def sign(self, data: bytes) -> bytes:
+        raise NotImplementedError
+
+
+class KeySigner(ClientSigner):
+    """Software key in memory (the default, from key_file / p12_file)."""
+
+    def __init__(self, private_key):
+        self._key = private_key
+
+    def public_key(self):
+        return self._key.public_key()
+
+    def sign(self, data: bytes) -> bytes:
+        return _sign_partner(self._key, data)
+
+    def __repr__(self) -> str:
+        return "KeySigner(" + type(self._key).__name__ + ")"
+
+
+class Pkcs11Signer(ClientSigner):
+    """EC P-256 key on a PKCS#11 token (HSM, smart card, SoftHSM), via python-pkcs11.
+
+        signer = Pkcs11Signer.open("/usr/lib/softhsm/libsofthsm2.so", token_label="mindlabs",
+                                   pin=os.environ["HSM_PIN"], key_label="mindlabs-client",
+                                   cert_file="client.crt")
+
+    The token hashes nothing: the SDK sends SHA-256(data) with CKM_ECDSA, which every token
+    supports, and turns the raw r||s answer into DER. The key never leaves the token.
+    For mTLS with the same key, build an ssl.SSLContext through OpenSSL's pkcs11 provider
+    (or terminate mTLS in a local sidecar such as stunnel) and pass it as ssl_context.
+    """
+
+    def __init__(self, key, public_key, mechanism=None):
+        if not isinstance(public_key, ec.EllipticCurvePublicKey) or public_key.curve.name != "secp256r1":
+            raise ValueError("Pkcs11Signer supports EC P-256 client keys")
+        if mechanism is None:
+            import pkcs11  # python-pkcs11; only needed for HSM keys
+            mechanism = pkcs11.Mechanism.ECDSA
+        self._key, self._public, self._mechanism = key, public_key, mechanism
+
+    @classmethod
+    def open(cls, library: str, *, token_label: str, pin: str, key_label: str, cert_file: str) -> "Pkcs11Signer":
+        import pkcs11
+        with open(cert_file, "rb") as f:
+            public = x509.load_pem_x509_certificate(f.read()).public_key()
+        session = pkcs11.lib(library).get_token(token_label=token_label).open(user_pin=pin)
+        key = session.get_key(object_class=pkcs11.ObjectClass.PRIVATE_KEY, label=key_label)
+        signer = cls(key, public, pkcs11.Mechanism.ECDSA)
+        signer._session = session  # keep the login alive with the signer
+        return signer
+
+    def public_key(self):
+        return self._public
+
+    def sign(self, data: bytes) -> bytes:
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        raw = self._key.sign(hashlib.sha256(data).digest(), mechanism=self._mechanism)
+        if len(raw) != 64:
+            raise MlbpSecurityError("PKCS#11 token returned a malformed ECDSA signature")
+        return encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+
+    def __repr__(self) -> str:
+        return "Pkcs11Signer()"
+
+
 # =========================================================================== config
 
 @dataclass
@@ -189,6 +281,9 @@ class MindLabsConfig:
     client_secret:       base64url, from the BP admin (shown to them once)
     server_signing_keys: {kid: public key PEM} from the BP admin; pinning is mandatory
     ca_file:             CA bundle for the server's TLS certificate (None: system store)
+    signer:              ClientSigner for a key outside files (HSM: Pkcs11Signer); then give
+                         cert_file and ssl_context (mTLS with that key), no key_file needed
+    ssl_context:         your own ssl.SSLContext holding the client cert + key (see MlbpClient)
     """
     base_url: str
     environment: str
@@ -205,6 +300,8 @@ class MindLabsConfig:
     read_timeout: float = 30.0
     max_retries: int = 2
     clock_skew_seconds: int = 120
+    signer: Optional[ClientSigner] = field(default=None, repr=False)
+    ssl_context: Optional[ssl.SSLContext] = field(default=None, repr=False)
 
     @staticmethod
     def from_env(prefix: str = "MINDLABS_") -> "MindLabsConfig":
@@ -256,26 +353,43 @@ class MindLabs:
             raise
 
     def _load_client_identity(self, c: MindLabsConfig) -> None:
+        key_file = key_password = None
         if c.p12_file:
             cert_file, key_file, key_password = self._unpack_p12(c.p12_file, c.p12_password)
+        elif c.signer is not None:
+            if not c.cert_file:
+                raise ValueError("cert_file is required with a signer")
+            if c.ssl_context is None and not c.key_file:
+                raise ValueError("a signer needs ssl_context (mTLS with the same key) or key_file")
+            cert_file, key_file, key_password = c.cert_file, c.key_file, c.key_password
         else:
-            if not (c.cert_file and c.key_file):
-                raise ValueError("cert_file + key_file (or p12_file) are required")
+            if not c.cert_file or not (c.key_file or c.ssl_context):
+                raise ValueError("cert_file + key_file (or p12_file, or signer + ssl_context) are required")
             cert_file, key_file, key_password = c.cert_file, c.key_file, c.key_password
         with open(cert_file, "rb") as f:
             cert = x509.load_pem_x509_certificate(f.read())
-        with open(key_file, "rb") as f:
-            self._signing_key = serialization.load_pem_private_key(
-                f.read(), key_password.encode() if key_password else None)
-        if cert.public_key().public_bytes(serialization.Encoding.DER,
-                                          serialization.PublicFormat.SubjectPublicKeyInfo) != \
-                self._signing_key.public_key().public_bytes(serialization.Encoding.DER,
-                                                            serialization.PublicFormat.SubjectPublicKeyInfo):
+        if c.signer is not None:
+            signer = c.signer
+        elif key_file:
+            with open(key_file, "rb") as f:
+                signer = KeySigner(serialization.load_pem_private_key(
+                    f.read(), key_password.encode() if key_password else None))
+        else:
+            raise ValueError("without key_file, pass a signer for the ClientHello signature")
+        spki = lambda k: k.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        if spki(cert.public_key()) != spki(signer.public_key()):
             raise ValueError("client certificate and private key do not match")
+        probe = b"mindlabs key match probe"
+        try:
+            _verify_partner(cert.public_key(), signer.sign(probe), probe)
+        except InvalidSignature:
+            raise ValueError("client certificate and private key do not match") from None
+        self._signer = signer
         self._thumbprint = sha256(cert.public_bytes(serialization.Encoding.DER))
         self._tls = dict(cert_file=cert_file, key_file=key_file, key_password=key_password, ca_file=c.ca_file,
                          connect_timeout=c.connect_timeout, read_timeout=c.read_timeout,
-                         max_retries=c.max_retries, clock_skew_seconds=c.clock_skew_seconds)
+                         max_retries=c.max_retries, clock_skew_seconds=c.clock_skew_seconds,
+                         ssl_context=c.ssl_context)
 
     def close(self) -> None:
         """Deletes the temporary cert/key files unpacked from the p12. Open transaction units
@@ -326,7 +440,7 @@ class MindLabs:
         nonce = os.urandom(32)
         hs_id = str(uuid.uuid4())
         issued_at = int(time.time())
-        signature = _sign_partner(self._signing_key, client_hello_signed_bytes(
+        signature = self._signer.sign(client_hello_signed_bytes(
             c.environment, c.partner_id, hs_id, nonce, epk, self._thumbprint, SUITE, issued_at))
         sh = self._post(client, HANDSHAKE_PATH, {
             "protocol_version": VERSION, "environment": c.environment, "partner_id": c.partner_id,

@@ -53,18 +53,18 @@ public final class MindLabsConfig {
 
     private final MlbpClientConfig client;
     private final String partnerId;
-    private final PrivateKey signingKey;
+    private final MlbpClientSigner signer;
     private final byte[] certificateThumbprint;
     private final byte[] clientSecret;
     private final Map<String, PublicKey> serverSigningKeys;
 
     private MindLabsConfig(Builder b) {
         this.partnerId = b.partnerId;
-        this.signingKey = b.privateKey;
+        this.signer = b.signer;
         this.certificateThumbprint = b.thumbprint;
         this.clientSecret = b.secret;
         this.serverSigningKeys = Collections.unmodifiableMap(new LinkedHashMap<>(b.serverKeys));
-        SSLContext ssl = MlbpClientConfig.mtlsContext(b.keyStore, b.keyStorePassword, b.trustStore);
+        SSLContext ssl = MlbpClientConfig.mtlsContext(b.keyStore, b.keyStorePassword, b.keyAlias, b.trustStore);
         this.client = new MlbpClientConfig(URI.create(b.baseUrl), b.environment, ssl, b.connectTimeout,
                 b.requestTimeout, b.maxRetries, null, b.clockSkew);
     }
@@ -81,8 +81,8 @@ public final class MindLabsConfig {
         return partnerId;
     }
 
-    PrivateKey signingKey() {
-        return signingKey;
+    MlbpClientSigner signer() {
+        return signer;
     }
 
     byte[] certificateThumbprint() {
@@ -109,7 +109,9 @@ public final class MindLabsConfig {
         private String partnerId;
         private KeyStore keyStore;
         private char[] keyStorePassword;
-        private PrivateKey privateKey;
+        private String keyAlias;
+        private MlbpClientSigner signer;
+        private MlbpClientSigner customSigner;
         private byte[] thumbprint;
         private KeyStore trustStore;
         private byte[] secret;
@@ -169,6 +171,59 @@ public final class MindLabsConfig {
             } catch (IOException | GeneralSecurityException e) {
                 throw new IllegalArgumentException("cannot load client certificate / key", e);
             }
+        }
+
+        /**
+         * Client certificate and key from any loaded JCA key store: a PKCS#11 HSM token,
+         * Windows-MY, a PKCS12 you loaded yourself. The key is used where it lives (mTLS
+         * and the ClientHello signature both go through its provider), so a
+         * non-extractable HSM key works.
+         *
+         * @param alias the key entry to use; null if the store holds exactly one key
+         */
+        public Builder clientKeyStore(KeyStore ks, char[] password, String alias) {
+            try {
+                return identity(ks, password, alias);
+            } catch (GeneralSecurityException e) {
+                throw new IllegalArgumentException("cannot use client key store", e);
+            }
+        }
+
+        /**
+         * Client key on a PKCS#11 token (HSM, smart card, SoftHSM) through the JDK's SunPKCS11
+         * provider. {@code providerConfig} is a SunPKCS11 config file, e.g.
+         * <pre>
+         * name = mindlabs
+         * library = /usr/lib/softhsm/libsofthsm2.so
+         * slot = 0
+         * </pre>
+         * The certificate issued by MindLabs must be stored on the token next to the key,
+         * under {@code alias}.
+         */
+        public Builder pkcs11(Path providerConfig, char[] pin, String alias) {
+            try {
+                java.security.Provider base = java.security.Security.getProvider("SunPKCS11");
+                if (base == null) {
+                    throw new IllegalStateException("SunPKCS11 provider not available in this JVM");
+                }
+                java.security.Provider p = base.configure(providerConfig.toAbsolutePath().toString());
+                java.security.Security.addProvider(p);
+                KeyStore ks = KeyStore.getInstance("PKCS11", p);
+                ks.load(null, pin);
+                return identity(ks, pin, alias);
+            } catch (IOException | GeneralSecurityException e) {
+                throw new IllegalArgumentException("cannot open PKCS#11 token from " + providerConfig, e);
+            }
+        }
+
+        /**
+         * Replaces the ClientHello signer, for a key JCA cannot reach (a cloud KMS, a signing
+         * service). Its public key must be the client certificate's. The client certificate
+         * and a key for mTLS are still needed from one of the other identity methods.
+         */
+        public Builder handshakeSigner(MlbpClientSigner signer) {
+            customSigner = Objects.requireNonNull(signer, "signer");
+            return this;
         }
 
         /** CA (PEM) that signed the server's TLS certificate; default: the JVM trust store. */
@@ -268,46 +323,56 @@ public final class MindLabsConfig {
                 throw new IllegalArgumentException("pin at least one serverSigningKey");
             }
             Objects.requireNonNull(baseUrl, "baseUrl");
+            if (customSigner != null) {
+                if (!java.util.Arrays.equals(customSigner.publicKey().getEncoded(), signer.publicKey().getEncoded())) {
+                    throw new IllegalArgumentException("handshakeSigner key is not the client certificate's key");
+                }
+                try {
+                    MlbpClientSigner.probe(customSigner);
+                } catch (GeneralSecurityException e) {
+                    throw new IllegalArgumentException("handshakeSigner failed its self-test", e);
+                }
+                signer = customSigner;
+            }
             return new MindLabsConfig(this);
         }
 
         private Builder identity(KeyStore ks, char[] password) throws GeneralSecurityException {
-            String alias = null;
-            for (Enumeration<String> e = ks.aliases(); e.hasMoreElements(); ) {
-                String a = e.nextElement();
-                if (ks.isKeyEntry(a)) {
-                    if (alias != null) {
-                        throw new IllegalArgumentException("client key store must hold exactly one private key");
-                    }
-                    alias = a;
-                }
-            }
+            return identity(ks, password, null);
+        }
+
+        private Builder identity(KeyStore ks, char[] password, String wanted) throws GeneralSecurityException {
+            String alias = wanted;
             if (alias == null) {
-                throw new IllegalArgumentException("client key store holds no private key");
+                for (Enumeration<String> e = ks.aliases(); e.hasMoreElements(); ) {
+                    String a = e.nextElement();
+                    if (ks.isKeyEntry(a)) {
+                        if (alias != null) {
+                            throw new IllegalArgumentException(
+                                    "client key store holds more than one private key: name the alias");
+                        }
+                        alias = a;
+                    }
+                }
+                if (alias == null) {
+                    throw new IllegalArgumentException("client key store holds no private key");
+                }
+            } else if (!ks.isKeyEntry(alias)) {
+                throw new IllegalArgumentException("client key store has no private key under alias " + alias);
             }
             Key key = ks.getKey(alias, password);
             Certificate cert = ks.getCertificate(alias);
-            if (!(key instanceof PrivateKey) || !(cert instanceof X509Certificate x509)) {
+            if (!(key instanceof PrivateKey pk) || !(cert instanceof X509Certificate x509)) {
                 throw new IllegalArgumentException("client key store entry is not a private key + X.509 certificate");
             }
-            probe((PrivateKey) key, x509.getPublicKey());
+            MlbpClientSigner s = MlbpClientSigner.of(pk, x509.getPublicKey());
+            MlbpClientSigner.probe(s);
             keyStore = ks;
             keyStorePassword = password;
-            privateKey = (PrivateKey) key;
+            keyAlias = alias;
+            signer = s;
             thumbprint = MlbpHandshake.sha256(x509.getEncoded());
             return this;
-        }
-
-        /** The certificate must belong to the key: sign with one, verify with the other. */
-        private static void probe(PrivateKey key, PublicKey pub) throws GeneralSecurityException {
-            byte[] data = "mindlabs key match probe".getBytes(StandardCharsets.US_ASCII);
-            byte[] sig = MlbpHandshake.signClientHello(key, data);
-            java.security.Signature v = MlbpHandshake.partnerSignature(pub);
-            v.initVerify(pub);
-            v.update(data);
-            if (!v.verify(sig)) {
-                throw new IllegalArgumentException("client certificate and private key do not match");
-            }
         }
 
         private static Collection<? extends Certificate> certificates(Path pem) throws IOException, GeneralSecurityException {

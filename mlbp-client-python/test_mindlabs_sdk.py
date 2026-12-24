@@ -31,9 +31,10 @@ VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test-v
 
 
 class _Resp:
-    def __init__(self, status, body):
+    def __init__(self, status, body, headers=None):
         self.status_code = status
         self.content = json.dumps(body).encode()
+        self.headers = headers or {}
 
     def json(self):
         return json.loads(self.content)
