@@ -1,5 +1,7 @@
 # mlbp-client
 
+**End-to-end flow (CSR to balance check):** see the [sequence diagram](https://ml-shahy.github.io/mlbp-client/) ([source](docs/flow.mmd)).
+
 Client SDKs for the **Shahy Topup** Business Partner API (MLBP-4.1).
 
 **Who this is for:** business partners and developers who want to top up mobile numbers,

@@ -1,0 +1,95 @@
+sequenceDiagram
+    autonumber
+    actor Ops as Partner operator
+    participant SDK as Partner app + MLBP SDK
+    actor Admin as MindLabs BP admin
+    participant Edge as nginx (TLS 1.3 mTLS edge)
+    participant BP as BP server (MLBP-4.1)
+    participant DB as BP database
+    participant KMS as AWS KMS / Secrets Manager
+
+    rect rgba(120, 160, 255, 0.10)
+    Note over Ops,KMS: Phase 1 - Onboarding (once per partner)
+    Ops->>SDK: createCrfRequest(company, e-mail)<br/>CLI: mlbpsdk crf / mindlabs_sdk.py crf
+    SDK->>SDK: Generate EC P-256 key pair<br/>client.key written 0600, never leaves the partner (or HSM)
+    SDK-->>Ops: client.csr (CN, O, SAN = e-mail), signed with the new key
+    Ops->>Admin: Send client.csr only (never the key)
+    Admin->>BP: Upload CSR for agent-id (admin portal)
+    BP->>BP: Verify CSR signature, key type, subject
+    BP->>BP: Sign client certificate with the partner CA
+    BP->>DB: Store certificate ACTIVE, bound to agent-id (SHA-256 fingerprint)
+    BP-->>Ops: E-mail client.crt to the SAN address
+    Admin->>BP: Issue client secret (32 bytes) + API login
+    BP->>BP: Wrap secret with credential wrap key<br/>(loaded from Secrets Manager at startup)
+    BP->>DB: Store secret AES-GCM wrapped, password BCrypt
+    BP-->>Admin: Client secret shown once
+    Admin->>BP: Fetch server signing key (kid + P-256 public key)
+    Admin-->>Ops: partner_id agent-id, client secret, API login,<br/>server kid + public key, CA cert (connection file)
+    Ops->>SDK: Configure: cert + key (or PKCS 11 token / HSM), client secret,<br/>pin server signing key by kid
+    end
+
+    rect rgba(120, 220, 160, 0.10)
+    Note over Ops,KMS: Phase 2 - connect(username, password): handshake + login
+    SDK->>SDK: Probe key matches certificate (sign/verify)<br/>thumbprint = SHA-256(certificate DER)
+    SDK->>Edge: TLS 1.3 handshake presenting client.crt
+    Edge->>Edge: Verify chain against partner CA, rate limit per certificate
+    SDK->>SDK: Ephemeral X25519 key, 32-byte nonce, handshake id, issued_at<br/>client_signature = Sign(client key, ClientHello fields)
+    SDK->>Edge: POST /bp/api/v3/session/handshake (ClientHello)
+    Edge->>BP: Forward + verified client certificate fingerprint
+    BP->>DB: Certificate registered, ACTIVE, belongs to agent-id?
+    BP->>BP: TLS fingerprint == thumbprint, client signature valid,<br/>issued_at within clock skew
+    BP->>BP: Server ephemeral X25519 + nonce, session_id, key_id<br/>th = SHA-256(transcript)
+    BP->>KMS: KMS Sign(SHA-256 digest of transcript), P-256 key<br/>(or local key from Secrets Manager)
+    KMS-->>BP: server_signature (DER ECDSA)
+    BP->>DB: Store pending handshake (60 s TTL)
+    BP-->>SDK: ServerHello (echoed fields, server nonce + ephemeral key,<br/>session_id, key_id, kid, transcript_time, server_signature)
+    SDK->>SDK: Echoed fields unchanged, kid is pinned, transcript_time in skew,<br/>verify server_signature with pinned key
+    par Both sides derive the same keys
+        SDK->>SDK: X25519 shared secret then HKDF-SHA256<br/>c2s, s2c, confirm_client, confirm_server
+    and
+        BP->>BP: Same derivation
+    end
+    SDK->>Edge: POST /bp/api/v3/session/handshake/finish<br/>credential_proof = HMAC(client secret, th), client_finish
+    Edge->>BP: Forward
+    BP->>BP: Verify credential_proof and client_finish
+    BP->>DB: Session ACTIVE, session keys wrapped at rest
+    BP-->>SDK: server_finish + access_token
+    SDK->>SDK: Verify server_finish (detects a man-in-the-middle)
+    SDK->>Edge: POST /bp/api/v3/session/login<br/>AES-256-GCM envelope containing username + password
+    Edge->>BP: Forward
+    BP->>BP: Decrypt envelope, reserve message_id + nonce (replay guard)
+    BP->>DB: Check API login (BCrypt), bind login to the session
+    BP-->>SDK: Encrypted response: username, expires_at
+    SDK-->>Ops: MindLabsTransactionUnit (logged in)
+    end
+
+    rect rgba(255, 190, 110, 0.12)
+    Note over Ops,KMS: Phase 3 - balance()
+    Ops->>SDK: unit.balance()
+    SDK->>SDK: New message_id, timestamp, 12-byte nonce<br/>AAD = env, partner, session, key, POST, path, message_id, timestamp<br/>ciphertext = AES-256-GCM(c2s, request)
+    SDK->>Edge: POST /bp/api/v3/business-partners/balance<br/>Authorization: Bearer access_token, encrypted envelope
+    Edge->>Edge: Rate limit 20 r/s per certificate
+    alt Rate limited
+        Edge-->>SDK: 429 + Retry-After
+        SDK->>SDK: Wait, retry within budget (circuit breaker per endpoint)
+    end
+    Edge->>BP: Forward + client certificate fingerprint
+    BP->>DB: Resolve session: ACTIVE, not idle (15 min) or past 8 h lifetime
+    BP->>DB: Certificate still ACTIVE and bound to this session's agent
+    BP->>BP: Timestamp window, decrypt + verify GCM tag with AAD
+    BP->>DB: Reserve (session, message_id) and nonce: rejects replays
+    BP->>DB: Read agent balance
+    BP->>BP: Encrypt response with s2c<br/>AAD adds HTTP status + response_to_message_id
+    BP-->>SDK: Encrypted response envelope
+    SDK->>SDK: Check response_to_message_id, verify tag, decrypt
+    alt SESSION_RENEWAL_REQUIRED (expired or key limit)
+        SDK->>BP: Repeat handshake + login (Phase 2), resend
+    end
+    SDK-->>Ops: BalanceResult (balance, currency AFN)
+    end
+
+    opt Done
+        Ops->>SDK: unit.close()
+        SDK->>BP: POST /bp/api/v3/session/logout (encrypted)
+        BP->>DB: Session REVOKED
+    end
